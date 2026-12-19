@@ -52,17 +52,14 @@ class Plan:
     detail: str = ""
 
 
-class Agent:
-    def __init__(self, db_path, *, clock=time.time, rules_path=BASE / "rules.json"):
-        self.db = Path(db_path)
-        self.db.parent.mkdir(parents=True, exist_ok=True)
-        self.clock = clock
+class Router:
+    """Stateless routing used by both the standard-library and LangGraph servers."""
+
+    def __init__(self, rules_path=BASE / "rules.json"):
         self.rules = json.loads(Path(rules_path).read_text(encoding="utf-8"))
         self.routes = {k: re.compile(v) for k, v in self.rules["routes"].items()}
         self.orders = self.rules["orders"]
         self.help = HelpCenter(json.loads((BASE / "knowledge.json").read_text(encoding="utf-8")))
-        with closing(sqlite3.connect(self.db)) as conn:
-            conn.executescript(SCHEMA)
 
     def plan(self, message, state):
         text = unicodedata.normalize("NFKC", message).upper()
@@ -108,6 +105,16 @@ class Agent:
         if has("order") or (oid and re.search("订单|状态|查询|查一下|详情|^查$|^查查$|^查下$", query)):
             return Plan("order", oid or previous)
         return Plan("knowledge", topic=query, detail=state.get("topic", "") if has("followup") else "")
+
+
+class Agent(Router):
+    def __init__(self, db_path, *, clock=time.time, rules_path=BASE / "rules.json"):
+        super().__init__(rules_path)
+        self.db = Path(db_path)
+        self.db.parent.mkdir(parents=True, exist_ok=True)
+        self.clock = clock
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(SCHEMA)
 
     def chat(self, data):
         if not isinstance(data, dict):

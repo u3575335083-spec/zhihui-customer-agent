@@ -1,0 +1,52 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: zhihui
+      MYSQL_USER: zhihui
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run python -m zhihui.configure}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run python -m zhihui.configure}
+    volumes:
+      - zhihui-db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u zhihui zhihui -e 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  tools:
+    build:
+      context: .
+      target: core
+    depends_on:
+      mysql:
+        condition: service_healthy
+    command: ["python", "-m", "uvicorn", "zhihui.tools:create_tools_api", "--factory", "--host", "0.0.0.0", "--port", "8114"]
+    environment:
+      STORE_URL: mysql+pymysql://zhihui:${MYSQL_PASSWORD}@mysql:3306/zhihui?charset=utf8mb4
+      TOOLS_KEY: ${TOOLS_KEY:?Run python -m zhihui.configure}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8114/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  agent:
+    build:
+      context: .
+      target: ${AGENT_TARGET:-core}
+    depends_on:
+      tools:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${AGENT_PORT:-8111}:8111"
+    environment:
+      DIALOGUE_URL: mysql+pymysql://zhihui:${MYSQL_PASSWORD}@mysql:3306/zhihui?charset=utf8mb4
+      TOOLS_ENDPOINT: http://tools:8114
+      TOOLS_KEY: ${TOOLS_KEY:?Run python -m zhihui.configure}
+      QWEN_MODEL: ${QWEN_MODEL:-}
+      QWEN_ADAPTER: ${QWEN_ADAPTER:-}
+      QWEN_DEVICE: cpu
+      QWEN_THREADS: ${QWEN_THREADS:-4}
+    volumes:
+      - ./runtime:/app/runtime:ro
+volumes:
+  zhihui-db:

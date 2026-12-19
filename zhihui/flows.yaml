@@ -1,0 +1,11 @@
+# Only predefined tools can execute. Business writes have fixed entry points.
+order:         {kind: task, slot: order_id, tool: orders.get, reuse: true}
+tracking:      {kind: task, slot: order_id, tool: tracking.get, reuse: true}
+refund_status: {kind: task, slot: order_id, tool: refund.status, reuse: true}
+refund:        {kind: task, slot: order_id, tool: refund.preview, reuse: false}
+confirm:       {kind: task, slot: order_id, tool: refund.confirm, reuse: false}
+cancel:        {kind: task, tool: refund.cancel}
+knowledge:     {kind: knowledge, tool: knowledge.search}
+hello:         {kind: dialogue, answer: "你好！可以查订单、追踪包裹或了解售后规则。"}
+multiple:      {kind: dialogue, answer: "一次只能办理一个订单，请明确单号和操作。"}
+uncertain:     {kind: dialogue, answer: "请说明要办理的事项，例如查物流、查订单或了解退款政策。"}

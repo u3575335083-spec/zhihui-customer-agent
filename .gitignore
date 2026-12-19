@@ -9,3 +9,15 @@ runtime/
 .env*
 .DS_Store
 Thumbs.db
+!.env.example
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.jsonl
+*.pem
+models/
+adapters/
+checkpoints/
+.cache/

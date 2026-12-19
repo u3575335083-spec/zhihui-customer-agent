@@ -1,0 +1,16 @@
+*
+!Dockerfile
+!requirements*.txt
+!engine.py
+!retrieval.py
+!rules.json
+!knowledge.json
+!app.js
+!app.css
+!index.html
+!zhihui/
+!zhihui/**/*.py
+!zhihui/*.yaml
+!zhihui/prompts/*.jinja2
+**/__pycache__/
+**/*.pyc

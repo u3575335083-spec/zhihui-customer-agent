@@ -1,101 +1,158 @@
 # 智汇客服 Agent
 
-一个可以离线运行的中文电商客服演示。问退款规则会返回资料出处，查物流会调用模拟订单工具，申请退款则要核对订单、金额和一次性凭证。每轮对话都能在页面查看六个处理阶段。
+一个能查订单、追踪物流、引用售后政策并办理模拟退款的中文客服。Qwen3 从用户消息中预测结构化任务，LangGraph 编排六个处理阶段。订单、物流和退款工具可作为单独的 FastAPI 服务运行，SQLAlchemy 将会话与模拟账本写入 MySQL 或 SQLite。
 
-![智汇客服运行界面](docs/preview.png)
+![加载 Qwen3 LoRA 后的物流查询与六阶段轨迹](docs/service.png)
 
-## 快速运行
+所有订单、训练模板和规则都是虚构的。确认操作只写入模拟申请记录。项目没有接通真实用户账号、物流供应商或支付网关。页面只适合在本机使用，请勿输入个人信息。
 
-使用 Python 3.10 或更高版本，下载或克隆仓库后在项目根目录运行。只用 Python 标准库，不用安装依赖、准备模型或配置密钥。
+| 目的 | 入口 | 如何确认 |
+| --- | --- | --- |
+| 先体验交互 | [离线版](docs/offline.md) · `python app.py` | 访问本机 8011，使用标准库规则引擎 |
+| 跑通工作流和数据库 | [FastAPI](zhihui/api.py) · 本机 8111 | `/api/health` 显示 LangGraph，默认 SQLite |
+| 训练并替换规划模型 | [Qwen3 + LoRA](zhihui/train.py) | 加载适配器后显示 Qwen + LoRA |
+| 独立部署业务服务 | [Compose](compose.yaml) | MySQL 持久化，工具通过内部 HTTP 调用 |
+
+## 1. 先运行工作流
+
+建议使用 Python 3.12，在仓库根目录创建并激活虚拟环境。Windows PowerShell 用 `.\.venv\Scripts\Activate.ps1`，Linux 用 `source .venv/bin/activate`。
 
 ```sh
-python app.py
+python -m venv .venv
+# 激活虚拟环境后执行
+python -m pip install -r requirements.txt
+python -m uvicorn zhihui.api:create_app --factory --host 127.0.0.1 --port 8111
 ```
 
-用浏览器打开 [本地客服页面](http://127.0.0.1:8011/)。Windows 可直接双击 `start_windows.cmd` 启动并打开浏览器。若默认端口被占用，改用 `python app.py --port 8021`，再打开对应端口。按 Ctrl+C 停止服务。
+打开[聊天页面](http://127.0.0.1:8111/)或[接口文档](http://127.0.0.1:8111/docs)。没有设置 `QWEN_MODEL` 时，服务只运行规则、工作流及工具，启动时不下载权重。另开终端运行 `python -m zhihui.probe`，将通过 HTTP 创建一个新会话并提交一笔模拟申请。
 
-## 试用三分钟
-
-| 在聊天框输入 | 预期结果 |
+| 输入 | 可以观察到的结果 |
 | --- | --- |
-| 查物流 | 提示补充订单号，点击演示订单 DEMO-1001 后显示运输进度 |
-| DEMO-1001 退款多久能到账 | 引用 R01 到账规则，无退款预览 |
-| 不要退款，先查 DEMO-1001 物流 | 处理物流查询，撤销本会话已有的待确认预览 |
-| 申请退款 DEMO-1002 | 显示折叠伞和 ¥59.00，可确认或取消模拟申请 |
-| DEMO-1002 退款进度 | 若已确认，返回本会话的同一笔模拟记录编号 |
-| 申请退款 DEMO-1003 | 定制商品不符合自助退款条件 |
-| 优惠券能叠加吗 | 从本地知识库检索规则，附 C01 文档编号 |
+| 查物流 → 退款多久到账 → DEMO-1001 | 缺失单号时先提问，插入政策问答后仍可继续查询物流 |
+| 不要退款，先查 DEMO-1001 物流 | 否定语句优先，不创建退款预览 |
+| 申请退款 DEMO-1002 | 展示折叠伞和 ¥59.00。点击确认，取得以 SIM 开头的模拟编号 |
+| DEMO-1002 退款进度 | 查到本会话此前的申请，重复确认不会再写一条 |
+| 申请退款 DEMO-1003 | 定制商品不符合条件 |
+| DEMO-1001 和 DEMO-1002 都查一下 | 提醒一次指定一个单号 |
 
-每次新发普通消息都会令本会话的旧预览失效。若想体验不同路径，点击“新会话”切换到新的模拟用户空间。页面刷新会保留当前标签页的会话编号，已显示的气泡与确认按钮不会恢复。
+## 2. 从合成数据到 LoRA 适配器
 
-## 实现思路
+[数据生成器](zhihui/data.py)提供订单、物流、退款、退款进度、政策问答、问候和澄清七类任务。它将固定的问法模板与单号、称呼、结尾组合成 10,000 行训练数据。另有七条不同措辞的留出题用于验证流程。行数不能代表客流规模或真实对话的多样性。
 
-| 阶段 | 行为 |
-| --- | --- |
-| 意图识别 | 对中英文标点和大小写做规范化，结合否定、疑问、明确请求和演示单号分流 |
-| 任务规划 | 生成含意图、单号、历史话题的计划。只读查询可沿用上次订单，申请退款必须明确给出订单号或按提示补充 |
-| 规则校验 | 识别多单歧义、缺参和资格限制。确认时再次核对会话、订单、金额、有效期与凭证 |
-| 工具路由 | 独立选择本地订单、物流、知识检索或模拟退款工具 |
-| 业务执行 | 对资料做词法检索，或在 SQLite 事务中更新对话状态和模拟凭据 |
-| 生成回复 | 输出中文答复、资料引用、六阶段处理轨迹和必要的交互按钮 |
-
-- [engine.py](engine.py) 中的 `Agent.plan` 负责意图和上下文，`Agent.chat` 校验请求并开启事务，`Agent.execute` 执行计划并组织回复。
-- [rules.json](rules.json) 保存路由表达式、合成订单、预览有效期与上下文有效期。修改后重启服务。支持范围以这些规则为准，复杂歧义表达可能需要换一种问法。
-- [retrieval.py](retrieval.py) 先按 [知识库](knowledge.json) 关键词筛选候选，再结合 BM25 和双字重合度两份排序。优先匹配更长的关键词，等长时用 RRF 融合排名。命中后直接引用原文，缺乏依据时提示更换问题。
-- [app.py](app.py) 仅监听本机回环地址，页面全部使用本地静态文件。默认数据库为 `runtime/state.sqlite3`，可用 `--db` 指定独立的演示库。
-
-### 如何防止误提交
-
-每个会话同一时间仅允许一份预览，默认 120 秒有效。服务端保存随机凭证的 SHA-256 摘要，原始凭证只随预览响应返回。确认或取消时需带上原会话、订单和凭证。只发送“确认”这类文字无法提交申请。
-
-服务端用 `BEGIN IMMEDIATE` 将凭证核对、消费和记录写入放在同一 SQLite 事务中，另有会话与订单联合主键防止重复记录。并发确认只有一次成功。已有记录的订单再次申请会返回原编号。确认后无法用取消预览来删除已记录的模拟申请。
-
-SQLite 保存订单上下文、待补充事项、最近知识话题、凭证摘要与模拟记录，不写入完整聊天文本。上下文默认 30 分钟失效，过期状态在后续请求时清理。模拟记录单独保留。
-
-## 接口示例
-
-| 请求 | 返回 |
-| --- | --- |
-| `GET /api/health` | 服务状态与本地演示标志 |
-| `GET /api/orders` | 演示单号、商品、金额和状态 |
-| `POST /api/chat` | 使用 UTF-8 JSON 发送普通消息或确认操作 |
-
-启动服务后，可在另一终端运行以下 Python 代码。省略会话编号会创建新会话，后续请求请复用返回的编号。
-
-```python
-import json
-from urllib.request import Request, urlopen
-
-def chat(**fields):
-    req = Request("http://127.0.0.1:8011/api/chat",
-                  data=json.dumps(fields).encode("utf-8"),
-                  headers={"Content-Type": "application/json"})
-    with urlopen(req, timeout=5) as response:
-        return json.load(response)
-
-faq = chat(message="DEMO-1001 退款多久能到账")
-print(faq["message"], faq["sources"], faq["trace"])
-
-preview = chat(session_id=faq["session_id"], message="申请退款 DEMO-1002")
-print(preview["message"])
-if preview["requires_confirmation"]:
-    action = "confirm_refund" if input("键入 YES 确认模拟申请，其他输入取消 ") == "YES" else "cancel_refund"
-    result = chat(session_id=preview["session_id"], action=action,
-                  order_id=preview["order_id"], confirmation_token=preview["confirmation_token"])
-    print(result["status"], result["message"])
+```sh
+python -m zhihui.data
 ```
 
-普通消息最多 800 字符，消息和确认操作不能一起提交。无效 JSON 或字段返回 HTTP 400。业务分支通过 `status` 区分，包含 `clarify`、`preview`、`confirmed`、`cancelled`、`recorded`、`invalid_confirmation`、`ineligible`、`not_found`、`no_evidence` 和 `ok`。
+默认生成 `runtime/train.jsonl` 和 `runtime/holdout.jsonl`。自备已脱敏、获授权的数据时，每行以 UTF-8 保存一个对象，例如 `{"message":"快递到哪了","intent":"tracking"}`。标签见 [LABELS](zhihui/data.py)。先按原始会话与问法模板分组，再切分训练集和评测集，避免同一对话跨集合。模型读取消息的前 256 个字符。
 
-## 验证
+### 在 CPU 上验证微调
+
+首次运行需要下载模型，或将模型名换成含 tokenizer、配置和 safetensors 权重的本地目录。建议使用独立的 CPU 环境。已安装合适的 PyTorch 时可跳过第一行。
+
+```sh
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements-model.txt
+python -m zhihui.train --model Qwen/Qwen3-0.6B --device cpu --steps 10 --threads 4 --output runtime/lora
+```
+
+默认每步处理一条样本，10 步只验证训练和保存路径。如果内存紧张，可加 `--last-layers 2` 只训练最后两个块的低秩矩阵。输出目录含适配器权重、配置和逐步记录损失、梯度范数及耗时的 `metrics.json`。重新运行时请为不同实验指定不同的输出目录。
+
+### 本地复现实验
+
+在 Python 3.12、PyTorch 2.8.0 CPU、Transformers 4.57.3 和 PEFT 0.18.0 下运行上面的 0.6B 命令，将步数改为 `--steps 42`。使用默认随机种子 42、秩 8、学习率 0.0002，更新 1,146,880 个参数。每步一条合成指令，本轮实际训练 42 条。保存并重新加载 LoRA 后，运行 `python -m zhihui.evaluate`，对同一组七条留出题分别关闭和开启适配器。
+
+| 规划模型 | 命中 | 宏平均 F1 |
+| --- | ---: | ---: |
+| Qwen3-0.6B 基座 | 3 / 7 | 0.3571 |
+| Qwen3-0.6B + LoRA | 6 / 7 | 0.8095 |
+
+每类只有一道题，微调后仍漏判了优惠券政策问答。这里仅验证训练、加载和评估能否贯通，无法据此预测线上准确率或人工转接率。下方 8B 配置需要另行训练和评估。
+
+### 在 CUDA 机器上训练 Qwen3-8B
+
+先在独立环境安装与本机 CUDA 匹配的 PyTorch，然后安装下列依赖。按显存调整模型、秩、梯度累积和步数。以下设定使用 4 位 NF4、双重量化和梯度检查点，1250 次更新、每次累积 8 条，合计处理 10,000 条样本。
+
+```sh
+python -m pip install -r requirements-model.txt bitsandbytes
+python -m zhihui.train --model Qwen/Qwen3-8B --device cuda --qlora --rank 16 --steps 1250 --accumulate 8 --lr 0.0002 --data runtime/train.jsonl --output runtime/qwen8b-qlora
+```
+
+去掉 `--qlora` 可使用非量化的 LoRA。另有 [Unsloth 路径](zhihui/train.py)，请在单独的 CUDA 环境先安装兼容的 `unsloth` 和 `bitsandbytes`，再安装 `requirements.txt` 并运行 `python -m pip check`。在上面的训练命令中追加 `--unsloth` 即可调用 `FastLanguageModel`。这个分支要求所有层参与，不能和 `--last-layers` 同用。
+
+训练时将 [Jinja2 指令](zhihui/prompts/intent.jinja2)和用户消息传入 Qwen 的对话模板，关闭思考模式。固定 JSON 前缀后，模型学习任务代号、闭合字符和结束标记，提示部分的标签置为 -100。LoRA 更新注意力层的 `q_proj` 和 `v_proj`。推理只比较七个合法代号的下一词元分数，生成如 `{"task":"B"}` 的候选命令。订单号、金额和确认凭证始终由程序校验。
+
+### 加载、评估与在线验证
+
+先停止原服务，在同一终端设置基座和适配器。必须使用训练时的同一基座。Windows PowerShell 示例如下。
+
+```powershell
+$env:QWEN_MODEL="Qwen/Qwen3-0.6B"
+$env:QWEN_ADAPTER="runtime/lora"
+$env:QWEN_DEVICE="cpu"
+```
+
+Linux 用户可执行 `export QWEN_MODEL=Qwen/Qwen3-0.6B QWEN_ADAPTER=runtime/lora QWEN_DEVICE=cpu`。加载前面的 8B QLoRA 实验时，将各项替换为 `Qwen/Qwen3-8B`、`runtime/qwen8b-qlora`、`cuda`，另设 `QWEN_4BIT=1`。直接运行 Python 命令时读取的是进程环境变量。
+
+```sh
+python -m zhihui.evaluate
+python -m zhihui.verify
+python -m uvicorn zhihui.api:create_app --factory --host 127.0.0.1 --port 8111
+```
+
+- [评测](zhihui/evaluate.py)在相同的基座上分别关闭和启用适配器，在 `runtime/evaluation.json` 记录准确率、宏平均 F1、各意图 F1 和误判退款的次数。它只测模型候选，不计入规则修正。七条题只用于检查程序，公开效果需要独立且有代表性的评测集。
+- 自备数据可用 `python -m zhihui.evaluate --train runtime/train.jsonl --data runtime/holdout.jsonl`。脚本检查消息文本的精确重合，仍需人工审查语义相近的问题。
+- [验证](zhihui/verify.py)实际加载模型和适配器，经过 FastAPI 测试客户端验证任务代号、工具路由、引用和防重。默认使用临时 SQLite 数据库。若环境中指定外部地址，则会向该测试服务写入合成记录。
+- 在线服务可用 `python -m zhihui.probe --require-adapter` 检查。页面右侧展示本轮处理轨迹，接口返回 `model_plan` 与最终的 `decision_source`。
+
+## 3. MySQL 与独立工具服务
+
+先停止本地 8111 服务。下列命令创建随机工具密钥和数据库口令，已存在的 `.env` 会保留。首次构建需联网。
+
+```sh
+python -m zhihui.configure
+docker compose up --build -d
+docker compose ps
+python -m zhihui.probe --require-http-tools
+```
+
+[Compose](compose.yaml) 只将客服服务绑定到本机 8111。MySQL 8.4 和内部工具不映射主机端口。默认使用轻量镜像，若要同时验证模型，可先在主机完成 CPU 训练，把同一基座文件放进 `runtime/qwen`，将 [.env 示例](.env.example)对应的三个值在本地 `.env` 中改为下列内容。若终端中已设置同名变量，Compose 优先使用终端值，建议新开终端。
+
+```dotenv
+AGENT_TARGET=cpu
+QWEN_MODEL=/app/runtime/qwen
+QWEN_ADAPTER=/app/runtime/lora
+```
+
+再次执行 `docker compose up --build -d`，等待模型加载后运行 `python -m zhihui.probe --require-adapter --require-http-tools`。容器只读挂载 `runtime`，模型和数据不打入镜像。执行 `docker compose down` 停止服务并保留 MySQL 数据卷。已有数据卷的密码不会随 `.env` 自动更新。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `DIALOGUE_URL` | 会话库，默认 `sqlite:///runtime/dialogue.db` |
+| `STORE_URL` | 订单与模拟账本，默认 `sqlite:///runtime/commerce.db`。使用 SQLite 时两者必须分开 |
+| `TOOLS_ENDPOINT`、`TOOLS_KEY` | 配置独立 HTTP 工具和内部鉴权。未指定地址则使用进程内工具 |
+| `QWEN_DEVICE`、`QWEN_THREADS` | 推理设备和线程，默认为 auto 和 4 |
+
+## 4. 六个处理阶段与写入边界
+
+[Workflow](zhihui/workflow.py) 在持有数据库行锁前计算模型候选，再用 LangGraph 编排以下步骤。
+
+1. **意图识别**。明确的拒绝、政策问答与补充单号优先。规则未命中时，模型可在候选分数达到 0.55 后选择只读操作或问候。这个阈值只用于演示，受限类别的归一化分数无法代表真实置信概率。
+2. **任务规划**。[YAML](zhihui/flows.yaml) 配置工具、缺失参数和是否允许复用之前的订单。退款需要明确表达和单号，模型提出退款时仅要求澄清。
+3. **规则校验**。多单、缺参和歧义进入澄清。暂停查询时可以先问政策，暂停的退款任务遇到中途问答会失效。
+4. **工具路由**。通过 LangChain StructuredTool 调用[固定工具](zhihui/tools.py)。只有单独的确认操作才能进入 `refund.confirm`，模型不能指定函数名或金额。
+5. **业务执行**。[模拟商城](zhihui/store.py)在事务内核对会话、单号、资格、金额与 120 秒一次性凭证。只保存凭证摘要。凭证消费和账本写入处于同一事务，数据库联合主键阻止同一会话对同一订单重复提交。
+6. **生成回复**。服务返回经过校验的业务结果，政策答案直接引用[资料](knowledge.json)。[状态管理](zhihui/storage.py)记录会话槽位和轮次状态，不记录完整消息。30 分钟无活动后会话上下文失效。
+
+跨服务调用使用独立事务。工具超时时，客服返回 HTTP 503 并回滚当前会话变更。工具端可能已提交，因此应先查询退款进度。模拟会话编号用于隔离数据，没有实现真实用户认证和商户授权。
+
+## 5. 测试
+
+本机集成测试使用两个独立的 FastAPI 进程、MySQL 8.4 和上面的 0.6B 适配器。先查物流并补充订单号，再申请模拟退款，第一次确认返回 `confirmed`，使用同一凭证重试返回 `invalid_confirmation`，最后查询进度返回 `recorded`。桌面和手机宽度均验证了对话与确认入口。
 
 ```sh
 python -m unittest discover -v
 python verify_demo.py
+python -m unittest discover -s tests -v
 ```
 
-单元测试使用临时数据库与内存 HTTP 请求，覆盖缺参补充、上下文恢复、否定句、来源引用、凭证绑定、过期、取消、金额变更和并发防重。独立验收脚本在本机临时端口启动服务，检查真实 HTTP 请求后自动关闭。
-
-## 适用范围
-
-本仓库只包含合成订单和自编服务规则。对话规划采用可检查的规则，回答来自本地文本和模板。项目未接入外部模型、真实账户、支付接口或第三方物流。会话编号仅用于分隔模拟数据，不提供账户认证。请仅在本机体验，勿输入真实个人资料。
+第一、二条验证离线入口。第三条依赖 `requirements.txt`，覆盖接口校验、跨会话隔离、重启续接、凭证过期、金额变化、并发确认、工具异常和模型越权防护。[双服务测试](tests/test_http_services.py)在随机本机端口启动两个独立的 FastAPI 应用，通过真实 HTTP 测试物流查询、模拟退款、重复提交和进度查询，结束后关闭进程内服务。

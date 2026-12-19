@@ -123,7 +123,9 @@ fetch("/api/orders").then(r => r.json()).then(({orders}) => {
     button.onclick = () => ask(id);
     byId("orders").append(button);
   }
-  byId("health").textContent = "本地演示";
+  fetch("/api/health").then(r => r.json()).then(info => {
+    byId("health").textContent = info.planner ? info.mode + " · " + info.planner : "本地演示";
+  }).catch(() => { byId("health").textContent = "已连接"; });
 }).catch(() => {
   byId("health").textContent = "未连接";
   byId("health").className = "online error";
