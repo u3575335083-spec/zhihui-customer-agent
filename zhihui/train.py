@@ -1,6 +1,7 @@
 """Small-batch Qwen3 LoRA/QLoRA SFT. Run python -m zhihui.train --help."""
 import argparse
 import json
+import math
 from pathlib import Path
 from time import monotonic
 
@@ -12,7 +13,11 @@ def arguments():
     p.add_argument("--model", required=True, help="Local Qwen3 directory or model ID")
     p.add_argument("--output", type=Path, default=Path("runtime/lora"))
     p.add_argument("--data", type=Path, help="JSONL with message and intent, defaults to synthetic data")
-    p.add_argument("--steps", type=int, default=10, help="Number of optimizer updates")
+    p.add_argument("--steps", type=int, default=10, help="Total optimizer updates, including resumed steps")
+    p.add_argument("--checkpoint-every", type=int, default=0,
+                   help="Refresh checkpoints/latest.safetensors every N updates and at completion")
+    p.add_argument("--resume", type=Path, help="Resume from a trusted training snapshot")
+    p.add_argument("--preflight", action="store_true", help="Check dependencies and CUDA locally then exit")
     p.add_argument("--accumulate", type=int, default=1, help="One sequence per micro-batch")
     p.add_argument("--rank", type=int, default=8)
     p.add_argument("--last-layers", type=int, default=0, help="Restrict LoRA to final N layers (0 = all)")
@@ -25,6 +30,10 @@ def arguments():
     args = p.parse_args()
     if min(args.steps, args.accumulate, args.rank, args.threads) < 1 or args.lr <= 0 or args.last_layers < 0:
         p.error("Steps, accumulation, rank, threads and LR must be positive. Layers must be >= 0.")
+    if not math.isfinite(args.lr) or args.checkpoint_every < 0:
+        p.error("Expected a finite LR and a nonnegative checkpoint interval")
+    if args.resume and not args.resume.is_file():
+        p.error("Supply an existing training snapshot with --resume")
     if args.unsloth and (args.device == "cpu" or args.last_layers):
         p.error("Unsloth path requires CUDA and LoRA in all blocks.")
     return args
@@ -64,6 +73,11 @@ def setup(args):
 
 def main():
     args = arguments()
+    if args.preflight:
+        from .preflight import inspect_environment
+        report = inspect_environment(args)
+        print(json.dumps(report, indent=2))
+        raise SystemExit(1 if report["errors"] else 0)
     if args.unsloth:
         import unsloth  # noqa: F401  must precede transformers / peft
     import torch
@@ -82,8 +96,17 @@ def main():
     params = [p for p in net.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=args.lr)
     metrics = []
+    if args.checkpoint_every or args.resume:
+        from . import checkpoint
+
+        config = checkpoint.fingerprint(args, rows, net, tok)
+        destination = args.output / "checkpoints" / "latest.safetensors"
+        if args.resume:
+            metrics = checkpoint.restore(args.resume, net, opt, config, args.steps)
+            print(f"Restored {len(metrics)} of {args.steps} updates", flush=True)
+    elapsed = metrics[-1]["seconds"] if metrics else 0
     t0 = monotonic()
-    for step in range(args.steps):
+    for step in range(len(metrics), args.steps):
         opt.zero_grad(set_to_none=True)
         loss_sum = 0.0
         for n in range(args.accumulate):
@@ -100,10 +123,13 @@ def main():
         norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
         opt.step()
         metric = dict(step=step+1, loss=round(loss_sum, 5), grad_norm=round(float(norm), 5),
-                      seconds=round(monotonic()-t0, 2))
+                      seconds=round(elapsed + monotonic() - t0, 2))
         if step == 0 or step == args.steps-1 or (step+1) % 10 == 0:
             print(json.dumps(metric), flush=True)
         metrics.append(metric)
+        if args.checkpoint_every and ((step + 1) % args.checkpoint_every == 0 or step + 1 == args.steps):
+            checkpoint.save(destination, net, opt, config, metrics)
+            print(f"Saved training snapshot after step {step + 1}", flush=True)
     args.output.mkdir(parents=True, exist_ok=True)
     net.save_pretrained(str(args.output), safe_serialization=True)
     (args.output / "metrics.json").write_text(json.dumps({

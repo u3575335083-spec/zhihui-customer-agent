@@ -74,12 +74,38 @@ python -m zhihui.train --model Qwen/Qwen3-0.6B --device cpu --steps 10 --threads
 
 ```sh
 python -m pip install -r requirements-model.txt bitsandbytes
-python -m zhihui.train --model Qwen/Qwen3-8B --device cuda --qlora --rank 16 --steps 1250 --accumulate 8 --lr 0.0002 --data runtime/train.jsonl --output runtime/qwen8b-qlora
+python -m zhihui.train --model Qwen/Qwen3-8B --device cuda --qlora --data runtime/train.jsonl --preflight
+```
+
+[本机预检](zhihui/preflight.py)不会加载或下载模型。它检查依赖、CUDA 可用性、可用显存及数据文件路径。若有错误，进程以状态码 1 退出，需先处理错误。根据模型名称估算，80 亿参数全部按 4 位存储约需 3.73 GiB。实际训练还要容纳未量化层、激活、梯度、优化器和运行时开销。预检通过后建议先在目标 GPU 上用少量步骤试跑。
+
+```sh
+python -m zhihui.train --model Qwen/Qwen3-8B --device cuda --qlora --rank 16 --steps 1250 --accumulate 8 --lr 0.0002 --data runtime/train.jsonl --checkpoint-every 50 --output runtime/qwen8b-qlora
 ```
 
 去掉 `--qlora` 可使用非量化的 LoRA。另有 [Unsloth 路径](zhihui/train.py)，请在单独的 CUDA 环境先安装兼容的 `unsloth` 和 `bitsandbytes`，再安装 `requirements.txt` 并运行 `python -m pip check`。在上面的训练命令中追加 `--unsloth` 即可调用 `FastLanguageModel`。这个分支要求所有层参与，不能和 `--last-layers` 同用。
 
 训练时将 [Jinja2 指令](zhihui/prompts/intent.jinja2)和用户消息传入 Qwen 的对话模板，关闭思考模式。固定 JSON 前缀后，模型学习任务代号、闭合字符和结束标记，提示部分的标签置为 -100。LoRA 更新注意力层的 `q_proj` 和 `v_proj`。推理只比较七个合法代号的下一词元分数，生成如 `{"task":"B"}` 的候选命令。订单号、金额和确认凭证始终由程序校验。
+
+### 从中断处恢复训练
+
+指定 `--checkpoint-every 50` 后，每完成 50 次 AdamW 更新及完成最后一步时，程序会原子替换输出目录的 `checkpoints/latest.safetensors`。只保留最近一个完整快照。中断后从最后保存的更新继续，未保存的批次会重算。默认不开启快照，原有训练和推理命令保持有效。
+
+在上面的 8B 命令中追加 `--resume runtime/qwen8b-qlora/checkpoints/latest.safetensors`，保留相同的基座、数据和训练参数。**`--steps` 表示目标总步数**。例如中断时快照记录为 400，目标 1250，就再更新 850 步。若省略 `--checkpoint-every`，本次续训只导出最终适配器，期间不会刷新快照。
+
+下面用小模型复现一次只跑 1 步，再恢复到第 3 步的实验。另一个目录用于保存连续跑完 3 步的对照组。三条命令中的模型标识可统一替换为相同的本地权重路径。
+
+```sh
+python -m zhihui.train --model Qwen/Qwen3-0.6B --device cpu --threads 2 --rank 4 --last-layers 2 --steps 1 --checkpoint-every 1 --output runtime/continue_test/split
+python -m zhihui.train --model Qwen/Qwen3-0.6B --device cpu --threads 2 --rank 4 --last-layers 2 --steps 3 --checkpoint-every 2 --resume runtime/continue_test/split/checkpoints/latest.safetensors --output runtime/continue_test/resumed
+python -m zhihui.train --model Qwen/Qwen3-0.6B --device cpu --threads 2 --rank 4 --last-layers 2 --steps 3 --output runtime/continue_test/continuous
+```
+
+本机的 CPU 对照实验中，两个最终适配器的 8 个张量、共 40,960 个可训练参数逐元素相等。两次训练的三步损失均为 0.42079、2.26955、0.28504，记录的梯度范数也一致。该实验只验证恢复行为。不同硬件、精度或 GPU 算子可能引入数值差异。
+
+[快照实现](zhihui/checkpoint.py)将可训练参数、AdamW 一阶和二阶矩、步数、PyTorch 随机数状态和指标写入同目录的临时文件，刷新到磁盘后再替换前一份快照。恢复时核对训练样本顺序、基座、提示模板、训练参数、主要依赖版本及张量的名称、形状、类型和校验值。校验值只防意外损坏，请仅使用自己保存或来源可信的快照。加载过程不用 pickle。推理用的 `adapter_model.safetensors` 缺少优化器状态，无法直接续训。
+
+安装模型依赖后运行 `python -m unittest discover -s tests -p test_checkpoint.py -v`，可离线检查恢复结果、数据与参数变化、损坏文件、写入失败及 GPU 环境不足等分支。
 
 ### 加载、评估与在线验证
 
